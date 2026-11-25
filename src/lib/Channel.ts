@@ -8,7 +8,13 @@ import * as dot from 'dot-prop';
 
 interface ChannelEvents {
   model_created: (model: AppModel) => void;
-  model_updated: (model: ModelIdentity, patches: JsonPatch[]) => void;
+  /**
+   * `model` is the channel's own copy, already changed. `previous` holds what
+   * each changed field held before, keyed by the patches' paths
+   * (`details.age`) — or, after a resync, whose `patches` are empty, by
+   * top-level field. `version` and `updatedAt` are left out.
+   */
+  model_updated: (model: AppModel, patches: JsonPatch[], previous: Record<string, any>) => void;
   model_deleted: (model: ModelIdentity) => void;
 }
 
@@ -26,6 +32,12 @@ export type ReadonlyChannel = Pick<
 >;
 
 export class Channel extends EventEmitter<ChannelEvents> {
+  /**
+   * Fields every write changes. Left out of `model_updated`'s `previous`: they
+   * say that a model changed, not how.
+   */
+  private static readonly UNTRACKED_FIELDS = new Set([ 'version', 'updatedAt' ]);
+
   private name: string;
   private readonly items: Map<string, AppModel> = new Map();
   /**
@@ -97,7 +109,8 @@ export class Channel extends EventEmitter<ChannelEvents> {
    * Insert or replace a full model, version-guarded: writes only when the model
    * is new or strictly newer than the local copy (newer wins; equal/older is
    * dropped). Emits `model_created` when the item is new to the channel,
-   * otherwise `model_updated`. Used for create events and GET-based resyncs.
+   * otherwise `model_updated`, with no patches and the fields that differ from
+   * the copy it replaced. Used for create events and GET-based resyncs.
    */
   public upsert(model: AppModel): void {
     const current = this.items.get(model.id);
@@ -109,7 +122,7 @@ export class Channel extends EventEmitter<ChannelEvents> {
     this.items.set(model.id, model);
 
     if (current) {
-      this.emit('model_updated', model, []);
+      this.emit('model_updated', model, [], Channel.changedFields(current, model));
     } else {
       this.emit('model_created', model);
     }
@@ -117,15 +130,15 @@ export class Channel extends EventEmitter<ChannelEvents> {
 
   /**
    * Apply an update event's patches (in order) to an existing model and stamp
-   * its new version, then emit `model_updated`. The caller (client) only invokes
-   * this when `version` is exactly one ahead of the local copy; missing/gapped
-   * objects are resynced via `upsert` instead.
+   * its new version, then emit `model_updated` with what the patched fields
+   * held before. The caller (client) only invokes this when `version` is
+   * exactly one ahead of the local copy; missing/gapped objects are resynced
+   * via `upsert` instead.
    *
    * Returns `false` when a patch can't be applied exactly — an `append` to a
-   * field with no value yet, say, whose type only the schema knows. The version
-   * is then left as it was and nothing is emitted: the copy is behind the
-   * server, and the caller must re-read it rather than build on it. Patches
-   * before the failing one stay applied until the re-read replaces the copy.
+   * field with no value yet, say, whose type only the schema knows. The copy is
+   * then put back as it was and nothing is emitted: it is behind the server,
+   * and the caller must re-read it rather than build on it.
    */
   public applyPatches(id: string, patches: JsonPatch[], version: number): boolean {
     const obj = this.items.get(id);
@@ -134,15 +147,19 @@ export class Channel extends EventEmitter<ChannelEvents> {
       return false;
     }
 
+    const before = Channel.snapshotFields(obj, patches);
+
     for (const patch of patches) {
       if (!this.applyPatch(obj, patch)) {
+        Channel.restoreFields(obj, before);
+
         return false;
       }
     }
 
     obj.version = version;
 
-    this.emit('model_updated', obj, patches);
+    this.emit('model_updated', obj, patches, Channel.previousValues(before, patches));
 
     return true;
   }
@@ -192,6 +209,83 @@ export class Channel extends EventEmitter<ChannelEvents> {
     }
 
     return incoming.version <= current.version;
+  }
+
+  /**
+   * The top-level fields the patches touch, as they are before any of them
+   * applies. Copied: patches change arrays and nested objects in place, and a
+   * later patch can change a field an earlier one did.
+   */
+  private static snapshotFields(obj: AppModel, patches: JsonPatch[]): Record<string, any> {
+    const before: Record<string, any> = {};
+
+    for (const field of new Set(patches.flatMap(patch => patch.path.map(Channel.topLevelField)))) {
+      before[field] = structuredClone(obj[field]);
+    }
+
+    return before;
+  }
+
+  /** Put back the fields {@link snapshotFields} took, removing those it found without a value. */
+  private static restoreFields(obj: AppModel, before: Record<string, any>): void {
+    for (const [ field, value ] of Object.entries(before)) {
+      if (value === undefined) {
+        delete obj[field];
+      } else {
+        obj[field] = value;
+      }
+    }
+  }
+
+  /** What each path the patches name held before they applied, read from the snapshot. */
+  private static previousValues(before: Record<string, any>, patches: JsonPatch[]): Record<string, any> {
+    const previous: Record<string, any> = {};
+
+    for (const path of patches.flatMap(patch => patch.path)) {
+      if (!Channel.UNTRACKED_FIELDS.has(Channel.topLevelField(path))) {
+        previous[path] = dot.getProperty(before, path);
+      }
+    }
+
+    return previous;
+  }
+
+  /**
+   * The top-level fields in which two copies of a model differ, with what
+   * `before` held — `undefined` for a field it didn't have. For a resync, which
+   * has no patches to name them.
+   */
+  private static changedFields(before: AppModel, after: AppModel): Record<string, any> {
+    const previous: Record<string, any> = {};
+
+    for (const field of new Set([ ...Object.keys(before), ...Object.keys(after) ])) {
+      if (!Channel.UNTRACKED_FIELDS.has(field) && !Channel.sameValue(before[field], after[field])) {
+        previous[field] = before[field];
+      }
+    }
+
+    return previous;
+  }
+
+  /** Deep equality for JSON values: primitives, arrays and plain objects. */
+  private static sameValue(a: unknown, b: unknown): boolean {
+    if (a === b) {
+      return true;
+    }
+
+    if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null || Array.isArray(a) !== Array.isArray(b)) {
+      return false;
+    }
+
+    const keys = Object.keys(a);
+
+    return keys.length === Object.keys(b).length
+      && keys.every(key => Object.hasOwn(b, key) && Channel.sameValue((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key]));
+  }
+
+  /** The top-level field a dot path is under: `details` for `details.age`. */
+  private static topLevelField(path: string): string {
+    return path.split('.')[0];
   }
 
   /**

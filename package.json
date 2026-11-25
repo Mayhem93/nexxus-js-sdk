@@ -58,6 +58,6 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/Mayhem93/nexxus-js-sdk.git"
+    "url": "git+https://github.com/Mayhem93/nexxus-js-sdk.git"
   }
 }

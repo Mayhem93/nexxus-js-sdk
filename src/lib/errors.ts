@@ -35,9 +35,11 @@ export interface NexxusErrorParams {
  * - Rate limited → `name` is `"TooManyRequestsException"`, `statusCode` is
  *   `429`, and {@link retryAfter} is the number of seconds to wait.
  * - Transport/network failure → `name` is `"NetworkError"`, `statusCode` is `0`,
- *   and the underlying error is available on `cause`. In a browser it is also
- *   what a page on an origin the deployment doesn't list gets: the browser
- *   blocks the request and doesn't say why.
+ *   and the underlying error is available on `cause`. In Node the message says
+ *   why: a certificate that can't be verified, a name that doesn't resolve, a
+ *   refused connection. A browser gives no reason; it is also what a page on an
+ *   origin the deployment doesn't list gets: the browser blocks the request and
+ *   doesn't say why.
  * - Timeout → `name` is `"TimeoutError"`, `statusCode` is `0`. Whether the
  *   server acted on the request is unknown.
  *

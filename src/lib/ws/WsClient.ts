@@ -41,6 +41,9 @@ export interface WsClientConfig {
  * - `error` — a frame could not be parsed.
  */
 export class WsClient extends EventEmitter {
+  /** Why `connect` fails when {@link disconnect} closes the connection before it opened. */
+  private static readonly CLOSED_BEFORE_OPEN = 'The connection was closed before it opened';
+
   private ws: WebSocket | WSWebSocket | null = null;
   /**
    * Bumped by every `connect` and `disconnect`, so a `connect` still loading
@@ -82,7 +85,7 @@ export class WsClient extends EventEmitter {
           const { WebSocket } = await import('ws');
 
           if (generation !== this.generation) {
-            reject(new Error('The connection was closed before it opened'));
+            reject(new Error(WsClient.CLOSED_BEFORE_OPEN));
 
             return;
           }
@@ -184,7 +187,7 @@ export class WsClient extends EventEmitter {
    * replaced — are dropped: a late reply on an old socket would otherwise be
    * taken for the answer to a registration on the new one.
    */
-  private setupEventHandlers(onOpen: () => void, onMessage: (payload: TransportModelEventData) => void, onError: (error: any) => void): void {
+  private setupEventHandlers(onOpen: () => void, onMessage: (payload: TransportModelEventData) => void, onError: (error: Error) => void): void {
     const socket = this.ws;
 
     if (!socket) {
@@ -196,7 +199,12 @@ export class WsClient extends EventEmitter {
       const browserWs = socket as WebSocket;
 
       browserWs.onopen = () => onOpen();
-      browserWs.onerror = (error: Event | ErrorEvent) => onError(error);
+      // The event says nothing about the failure: the browser keeps the reason
+      // to its console. A socket no longer the current one failed because
+      // `disconnect` closed it while it was still opening.
+      browserWs.onerror = () => onError(new Error(
+        this.ws === socket ? `WebSocket connection to ${this.config.url} failed` : WsClient.CLOSED_BEFORE_OPEN
+      ));
       browserWs.onmessage = (event: MessageEvent) => {
         if (this.ws === socket) {
           this.handleIncoming(event.data, onMessage);

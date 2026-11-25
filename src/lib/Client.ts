@@ -43,7 +43,7 @@ import type { Logger, ILogObj } from 'tslog';
  * - `reconnected` — an automatic reconnect registered a new connection. The
  *   old connection's subscriptions went with it: subscribe again.
  * - `session_ended` ({@link SessionEndedEvent}) — the session is over and the
- *   user has to sign in again. The device id is kept.
+ *   user has to sign in again. The device id is kept; the transport is closed.
  * - `error` — a background operation failed.
  */
 export class NexxusClient extends EventEmitter {
@@ -226,6 +226,8 @@ export class NexxusClient extends EventEmitter {
    *   If it refused because the session is over, `session_ended` fires too.
    * @throws {NexxusTransportClosedError} when the connection closes before the
    *   worker answers — `1013` means try again later.
+   * @throws {Error} when the socket fails to open. A browser keeps the reason
+   *   to its console, so there the message only names the address.
    */
   public async initTransport(): Promise<void> {
     if (!this.wsClient) {
@@ -331,6 +333,9 @@ export class NexxusClient extends EventEmitter {
    * The next authentication then registers a **new device** — there is no
    * stored id left to hint with. To sign out but keep the device, use
    * {@link logout}.
+   *
+   * Closes the transport too: its connection was registered with the session
+   * being forgotten.
    */
   public async clearIdentity(): Promise<void> {
     await this.withSessionLock(async () => {
@@ -383,10 +388,9 @@ export class NexxusClient extends EventEmitter {
         failure = error;
       }
 
+      // Closes the transport too: see setCached.
       await this.applyIdentity({ token: null, refreshToken: null });
     });
-
-    this.disconnectTransport();
 
     if (hadSession) {
       this.emit('session_ended', { reason: 'logged_out' } satisfies SessionEndedEvent);
@@ -539,6 +543,10 @@ export class NexxusClient extends EventEmitter {
    * Replace the cached record. The one place it changes, so the refresh
    * schedule and the live connection always follow the token actually held —
    * whether this client refreshed it, another tab did, or a sign-in replaced it.
+   *
+   * Losing the token closes the transport. However it went — a logout, a
+   * refused refresh, another tab, a cleared identity — the session is over
+   * here, and its connection must not go on delivering its events.
    */
   private setCached(identity: StoredIdentity): void {
     const previousToken = this.identity?.token;
@@ -548,6 +556,8 @@ export class NexxusClient extends EventEmitter {
 
     if (identity.token !== undefined && identity.token !== previousToken) {
       this.moveTransportOnto(identity.token);
+    } else if (identity.token === undefined && previousToken !== undefined) {
+      this.disconnectTransport();
     }
   }
 
@@ -665,7 +675,8 @@ export class NexxusClient extends EventEmitter {
   }
 
   /**
-   * Drop both tokens, keep the device, and say so. The caller holds the lock.
+   * Drop both tokens — closing the transport with them — keep the device, and
+   * say so. The caller holds the lock.
    */
   private async endSessionLocked(reason: SessionEndReason): Promise<void> {
     await this.applyIdentity({ token: null, refreshToken: null });

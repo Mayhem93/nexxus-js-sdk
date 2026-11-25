@@ -42,7 +42,7 @@ export class HttpHandler {
       // The request never completed (DNS, connection refused, CORS, offline…).
       throw new NexxusError({
         name: 'NetworkError',
-        message: cause instanceof Error ? cause.message : 'The network request failed',
+        message: HttpHandler.describeFailure(cause),
         statusCode: 0,
         cause,
       });
@@ -78,6 +78,44 @@ export class HttpHandler {
       headers: responseHeaders,
       body,
     };
+  }
+
+  /**
+   * Why a request never completed, in one line. Node's fetch says only "fetch
+   * failed", and keeps the reason on its `cause`: a certificate it can't
+   * verify, a name that doesn't resolve, a refused connection. So the reason
+   * goes in the message. A browser gives no reason at all.
+   */
+  private static describeFailure(error: unknown): string {
+    if (!(error instanceof Error)) {
+      return 'The network request failed';
+    }
+
+    const reason = HttpHandler.reasonOf(error.cause);
+
+    return reason && !error.message.includes(reason) ? `${error.message}: ${reason}` : error.message;
+  }
+
+  /**
+   * An error's message, with its `code` when the message doesn't name it
+   * already. An `AggregateError` (every address of a name refused, say) has no
+   * message of its own, so it's its errors'.
+   */
+  private static reasonOf(error: unknown): string | undefined {
+    if (!(error instanceof Error)) {
+      return undefined;
+    }
+
+    const message = error instanceof AggregateError && !error.message
+      ? [ ...new Set(error.errors.map(inner => HttpHandler.reasonOf(inner)).filter(Boolean)) ].join('; ')
+      : error.message;
+    const code = (error as { code?: unknown }).code;
+
+    if (typeof code === 'string' && !message.includes(code)) {
+      return message ? `${message} (${code})` : code;
+    }
+
+    return message || undefined;
   }
 
   /**
