@@ -103,7 +103,7 @@ export interface SubscribeOutput {
  */
 export class SubscribeCommand extends Command<SubscribeInput, ReadonlyChannel> {
   constructor(input: SubscribeInput) {
-    super(input, { authEnabled: true, requiresConnection: true });
+    super(input, { authEnabled: true, connection: 'required' });
   }
 
   public resolveRequest() {

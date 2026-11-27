@@ -465,6 +465,12 @@ export interface ModelIdentity {
 /** Channels (subscription getKey() values) an event was routed to. */
 export interface TransportMetadata {
   channels: string[];
+
+  /**
+   * The write that made the change ({@link WriteAcceptedOutput}). Only on the
+   * connection that sent it: every other connection gets the event without it.
+   */
+  requestId?: string;
 }
 
 /**
@@ -533,6 +539,59 @@ export type TransportModelEventData =
 export type ResyncReason = 'not_in_channel' | 'no_version' | 'version_gap' | 'patch_not_applied';
 
 /**
+ * What a create, update or delete answers. The server accepts the write and
+ * applies it shortly after, so the change isn't readable yet when this
+ * arrives.
+ *
+ * `requestId` is the id the server gave the write. While a transport
+ * connection is registered, the write names it, and the client's
+ * `request_completed` or `request_failed` event then carries the id, as do
+ * the channel events the write causes on that connection.
+ */
+export interface WriteAcceptedOutput {
+  message: string;
+  requestId: string;
+}
+
+/**
+ * Payload of the client's `request_completed` and `request_failed` events: the
+ * write they're about.
+ */
+export interface RequestOutcomeEvent {
+  /** The id the write's command resolved with ({@link WriteAcceptedOutput}). */
+  requestId: string;
+}
+
+/**
+ * Why a write failed, as a `request_failed` frame says.
+ *
+ * - `not_found` — the record to update or delete doesn't exist: it never did,
+ *   or it was deleted.
+ * - `invalid` — the write can't be carried out, however often it's sent.
+ * - `error` — it kept failing on the server until the server gave up on it.
+ * - `not_notified` — the write went through, but its subscribers weren't told.
+ *   The client logs it, and reports no failure.
+ *
+ * Left open to other strings, so a reason added server-side later doesn't make
+ * the type lie.
+ */
+export type RequestFailureReason = 'not_found' | 'invalid' | 'error' | 'not_notified' | (string & {});
+
+/** Server → client: a write the connection sent went through, and its subscribers were told. */
+export interface TransportRequestCompletedData extends RequestOutcomeEvent {
+  event: 'request_completed';
+}
+
+/** Server → client: a write the connection sent failed. */
+export interface TransportRequestFailedData extends RequestOutcomeEvent {
+  event: 'request_failed';
+  reason: RequestFailureReason;
+
+  /** What went wrong, for humans. */
+  message: string;
+}
+
+/**
  * Server → client acknowledgement of a `refresh_access_token` frame. A
  * `register` frame's adds the connection's id — {@link TransportRegisterAck}.
  */
@@ -591,7 +650,9 @@ export type TransportServerMessage =
   | { event: 'error'; data: TransportErrorData }
   | { event: 'model_created'; data: TransportModelCreatedData }
   | { event: 'model_updated'; data: TransportModelUpdatedData }
-  | { event: 'model_deleted'; data: TransportModelDeletedData };
+  | { event: 'model_deleted'; data: TransportModelDeletedData }
+  | { event: 'request_completed'; data: TransportRequestCompletedData }
+  | { event: 'request_failed'; data: TransportRequestFailedData };
 
 /**
  * Client → server frames. Both carry an access token — never the refresh

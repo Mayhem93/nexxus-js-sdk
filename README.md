@@ -63,8 +63,9 @@ channel.on('model_created', (task) => console.log('new task', task.id));
 channel.on('model_updated', (task) => console.log('updated', task.id));
 channel.on('model_deleted', (task) => console.log('deleted', task.id));
 
-// 4. Mutate — changes flow back to every subscriber via the channel
-await client.send(new CreateModelCommand({ type: 'task', /* ...fields */ }));
+// 4. Mutate — the server applies the write shortly after, and the change flows
+//    back to every subscriber via the channel. See "Writes" for its outcome.
+const { requestId } = await client.send(new CreateModelCommand({ type: 'task', /* ...fields */ }));
 
 // ... on shutdown. Closes the transport and the identity store; a Node
 // process won't exit while the store's handle is open.
@@ -101,7 +102,7 @@ against.
 ```ts
 await client.getIdentity();   // { deviceId?, token?, refreshToken?, receivedAt?, userId? } — a copy
 await client.setIdentity({ token });  // for a token obtained out of band
-await client.clearIdentity(); // forget everything; the next login gets a NEW device
+await client.clearIdentity(); // forget everything and close the transport; the next login gets a NEW device
 ```
 
 The device id matters more than it looks. Every **login** replays it as a hint,
@@ -177,10 +178,11 @@ alive by itself:
   retries it once.
 
 When the refresh token itself is refused, the session is over. The client drops
-both tokens, keeps the device, and emits `session_ended`:
+both tokens, keeps the device, closes the transport and emits `session_ended`,
+as it does however the session ends:
 
 ```ts
-client.on('session_ended', ({ reason }) => showSignIn()); // 'refresh_rejected' | 'logged_out' | 'ended_elsewhere'
+client.on('session_ended', ({ reason }) => showSignIn()); // 'refresh_rejected' | 'transport_rejected' | 'logged_out' | 'ended_elsewhere'
 
 await client.refreshSession(); // refresh now — e.g. after UpdateUserCommand, to get fresh claims
 await client.logout();         // end the session, drop the tokens (even if the request fails), close the transport
@@ -235,9 +237,10 @@ subscribe again. Each subscription returns a new `Channel`, so move your
 listeners onto it.
 
 It doesn't reconnect after a close you made (`disconnectTransport()`,
-`logout()`, `close()`), after a logout (`4001`), an eviction (`4003`) or a
-token too large for the transport (`1009`), and it stops when the session ends;
-`willReconnect` on `disconnected` says which. After repeated `1013`s it waits longer between tries, up to 30 seconds.
+`logout()`, `clearIdentity()`, `close()`), after a logout (`4001`), an eviction
+(`4003`) or a token too large for the transport (`1009`); `willReconnect` on
+`disconnected` says which. When the session ends, the client closes the
+transport and stops reconnecting. After repeated `1013`s it waits longer between tries, up to 30 seconds.
 Calling `initTransport()` yourself takes over from a reconnect under way. To
 handle reconnecting yourself, pass `reconnect: false`.
 
@@ -263,6 +266,8 @@ Branch on the error's `code`, never its message. If the connection closes
 before the worker answers, it rejects with a `NexxusTransportClosedError`,
 whose `code` is the close code: `1013` means try again later, `4004` that the
 worker didn't answer in time, and `1009` that the access token is too large.
+If the socket can't open at all, it rejects with an `Error`. A browser keeps
+the reason to its console, so there the message only names the address.
 
 ### Channels
 
@@ -281,6 +286,25 @@ await channel.remoteCount();         // total matching on the server, on demand
 ```
 
 `channel.size` is what you hold locally; `channel.remoteCount()` is the server-side total for the channel's query (issued only when you call it — never automatically). For a single-`id` subscription it resolves locally without a request.
+
+`model_updated` passes the model, the patches applied, and `previous`: what each
+changed field held before, to show how it changed:
+
+```ts
+channel.on('model_updated', (task, patches, previous) => {
+  if ('score' in previous) highlight(task.id, task.score > previous.score ? 'up' : 'down');
+});
+```
+
+`previous` is keyed by the patches' paths (`details.age`). After a resync, which
+replaces the model whole and has no patches, it holds every top-level field that
+differs from the copy it replaced. `version` and `updatedAt` are left out. The
+model is the channel's own copy, changed in place: for state that detects
+changes by identity, such as React's, store a copy (`{ ...task }`).
+
+Every channel event also takes a last argument, `requestId`. It's set on the
+client whose write made the change (see [Writes](#writes)), and `undefined` on
+every other client.
 
 For a one-off read, use `SearchCommand` instead — a separate route, not a mode
 of subscribing. It needs no transport connection, creates no channel, and
@@ -302,6 +326,34 @@ await client.send(new UnsubscribeCommand({ type: 'task', filter: { priority: 'hi
 
 The client drops its local `Channel` on success, so a stale view can't outlive
 the subscription feeding it.
+
+### Writes
+
+The server accepts a create, update or delete and applies it shortly after. So
+the command resolves with the `requestId` the server gave the write, not with
+the change:
+
+```ts
+const { requestId } = await client.send(new UpdateModelCommand({ type: 'task', id, patch }));
+```
+
+While a transport connection is registered, the write names it, and the client
+then says how the write ended:
+
+```ts
+client.on('request_completed', ({ requestId }) => { /* applied, and its subscribers were told */ });
+client.on('request_failed', ({ requestId }) => { /* not applied: the log line says why */ });
+```
+
+- If this connection is subscribed to the change, the channel event comes
+  first, with the write's `requestId` as its last argument.
+- An event can fire before the command resolves.
+- Each write is reported at most once. The client remembers the last 100 it
+  reported, and drops the server's repeats of their frames.
+- No event comes for a write sent while no connection was registered, one whose
+  connection closed first, or one the server lost track of. A write that went
+  through without its subscribers being told (`not_notified`) is logged, not
+  reported.
 
 ### Versioning & resync
 

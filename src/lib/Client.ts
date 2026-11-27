@@ -9,6 +9,9 @@ import type {
   SessionEndReason,
   SessionEndedEvent,
   ResyncReason,
+  RequestOutcomeEvent,
+  TransportRequestCompletedData,
+  TransportRequestFailedData,
 } from './types';
 import { Command } from './Command';
 import { HttpHandler } from './HttpHandler';
@@ -44,7 +47,15 @@ import type { Logger, ILogObj } from 'tslog';
  *   old connection's subscriptions went with it: subscribe again.
  * - `session_ended` ({@link SessionEndedEvent}) — the session is over and the
  *   user has to sign in again. The device id is kept; the transport is closed.
+ * - `request_completed` ({@link RequestOutcomeEvent}) — a create, update or
+ *   delete went through, and its subscribers were told.
+ * - `request_failed` ({@link RequestOutcomeEvent}) — one failed, and wasn't
+ *   applied. The log line says why.
  * - `error` — a background operation failed.
+ *
+ * The two request events come only for a write sent while a transport
+ * connection was registered, and only while it stays open. Each fires at most
+ * once per request, possibly before the write's command resolves.
  */
 export class NexxusClient extends EventEmitter {
   /**
@@ -123,6 +134,12 @@ export class NexxusClient extends EventEmitter {
    */
   private static readonly SESSION_REQUEST_TIMEOUT_MS = 15_000;
 
+  /**
+   * How many reported writes are remembered, to drop the server's repeats of
+   * their frames. Repeats come soon after the first.
+   */
+  private static readonly REPORTED_REQUESTS_KEPT = 100;
+
   private config: NexxusClientConfig;
   private httpHandler: HttpHandler;
   private channels: Map<string, Channel> = new Map();
@@ -173,6 +190,9 @@ export class NexxusClient extends EventEmitter {
   /** The wait before the next attempt; grows only over consecutive `1013`s. */
   private reconnectDelayMs = NexxusClient.RECONNECT_DELAY_MS;
 
+  /** The writes already reported, oldest first; at most {@link REPORTED_REQUESTS_KEPT}. */
+  private readonly reportedRequests = new Set<string>();
+
   constructor(config: NexxusClientConfig) {
     super();
 
@@ -207,6 +227,8 @@ export class NexxusClient extends EventEmitter {
       this.wsClient.on('token_refreshed', () => {
         NexxusClient.logger.debug('transport: now running on the refreshed access token', { label: 'transport' });
       });
+      this.wsClient.on('request_completed', (completed: TransportRequestCompletedData) => this.onRequestCompleted(completed));
+      this.wsClient.on('request_failed', (failed: TransportRequestFailedData) => this.onRequestFailed(failed));
     }
   }
 
@@ -450,9 +472,13 @@ export class NexxusClient extends EventEmitter {
 
   /** One round trip: build the request, send it, and take in what came back. */
   private async execute<TInput, TOutput>(command: Command<TInput, TOutput>): Promise<TOutput> {
-    // Taken first: with no connection to name, the request is refused before
-    // it is built, let alone sent.
-    const connectionId = command.requiresConnection() ? this.registeredConnectionId() : undefined;
+    // Taken first: a request that needs a connection, with none to name, is
+    // refused before it is built, let alone sent. One that only names it, a
+    // write, goes without while none is registered.
+    const connection = command.connection();
+    const connectionId = connection === 'required' ? this.registeredConnectionId()
+      : connection === 'optional' ? this.connectionId
+      : undefined;
     const identity = await this.loadIdentity();
     const requestConfig = command.resolveRequest({ config: this.config, identity });
 
@@ -1307,39 +1333,96 @@ export class NexxusClient extends EventEmitter {
     attempt?.abort(new Error('Reconnecting was stopped'));
   }
 
+  // --- write requests ------------------------------------------------------
+
+  /** A write that named this connection went through: say so, once. */
+  private onRequestCompleted({ requestId }: TransportRequestCompletedData): void {
+    if (this.isFirstReport(requestId)) {
+      this.emit('request_completed', { requestId } satisfies RequestOutcomeEvent);
+    }
+  }
+
+  /**
+   * A write that named this connection failed. `not_notified` isn't a failure
+   * of the write, which went through, only its subscribers weren't told: it's
+   * logged, not reported. Any other reason is reported, once, and logged with
+   * the server's message, which the event doesn't carry.
+   */
+  private onRequestFailed({ requestId, reason, message }: TransportRequestFailedData): void {
+    if (reason === 'not_notified') {
+      NexxusClient.logger.warn('request: went through, but its subscribers were not told', { label: 'request', requestId, error: message });
+
+      return;
+    }
+
+    if (this.isFirstReport(requestId)) {
+      NexxusClient.logger.warn('request: failed', { label: 'request', requestId, reason, error: message });
+      this.emit('request_failed', { requestId } satisfies RequestOutcomeEvent);
+    }
+  }
+
+  /**
+   * Whether a write's outcome is news, remembering it if so. The server can
+   * send a frame more than once, and rarely a `request_failed` after the
+   * `request_completed` of a write that went through: the first frame stands.
+   */
+  private isFirstReport(requestId: string): boolean {
+    if (this.reportedRequests.has(requestId)) {
+      return false;
+    }
+
+    this.reportedRequests.add(requestId);
+
+    if (this.reportedRequests.size > NexxusClient.REPORTED_REQUESTS_KEPT) {
+      // A set keeps insertion order: the first is the oldest.
+      const [ oldest ] = this.reportedRequests;
+
+      this.reportedRequests.delete(oldest);
+    }
+
+    return true;
+  }
+
   // --- channels ------------------------------------------------------------
 
+  /**
+   * Route a model event to the channels it names. `requestId`, set on the
+   * connection whose write made the change, goes with it to the channel's
+   * event, through a resync too.
+   */
   private handleChannelMessage(payload: TransportModelEventData): void {
+    const { channels, requestId } = payload.metadata;
+
     switch (payload.event) {
       case 'model_created': {
         const { model } = payload;
-        this.dispatchToChannels(payload.metadata.channels, (channel) => channel.upsert(model));
+        this.dispatchToChannels(channels, (channel) => channel.upsert(model, requestId));
         break;
       }
 
       case 'model_updated': {
         const { model, patches } = payload;
-        this.dispatchToChannels(payload.metadata.channels, (channel) => {
+        this.dispatchToChannels(channels, (channel) => {
           const local = channel.get(model.id);
 
           if (!local) {
             // Not in our view slice — fetch the full current object rather
             // than guess.
-            void this.resync(channel, model.type, model.id, 'not_in_channel');
+            void this.resync(channel, model.type, model.id, 'not_in_channel', requestId);
           } else if (local.version === undefined) {
             // Held without a version to order this delta against, so fetch it
             // too. (A version-less copy was previously dropped here in silence:
             // `undefined + 1` is NaN, so every comparison below failed.)
-            void this.resync(channel, model.type, model.id, 'no_version');
+            void this.resync(channel, model.type, model.id, 'no_version', requestId);
           } else if (model.version === local.version + 1) {
-            if (!channel.applyPatches(model.id, patches, model.version)) {
+            if (!channel.applyPatches(model.id, patches, model.version, requestId)) {
               // A patch the copy can't follow exactly — an `append` to a field
               // with no value yet, say — so fetch the object instead.
-              void this.resync(channel, model.type, model.id, 'patch_not_applied');
+              void this.resync(channel, model.type, model.id, 'patch_not_applied', requestId);
             }
           } else if (model.version > local.version + 1) {
             // Missed at least one update — resync instead of applying a stale delta.
-            void this.resync(channel, model.type, model.id, 'version_gap');
+            void this.resync(channel, model.type, model.id, 'version_gap', requestId);
           }
           // else: model.version <= local.version -> stale/duplicate, ignore.
         });
@@ -1348,7 +1431,7 @@ export class NexxusClient extends EventEmitter {
 
       case 'model_deleted': {
         const { model } = payload;
-        this.dispatchToChannels(payload.metadata.channels, (channel) => channel.remove(model));
+        this.dispatchToChannels(channels, (channel) => channel.remove(model, requestId));
         break;
       }
     }
@@ -1357,16 +1440,17 @@ export class NexxusClient extends EventEmitter {
   /**
    * Fetch the current full model and version-guarded-upsert it into the channel.
    * Used when an update can't be applied to the channel's copy; `reason` says
-   * why ({@link ResyncReason}) and goes on the log lines.
+   * why ({@link ResyncReason}) and goes on the log lines. `requestId`, the
+   * update's, goes on the channel's event.
    * Fire-and-forget: failures surface via the client 'error' event, and the next
    * update for the object re-triggers a resync, so it self-heals.
    */
-  private async resync(channel: Channel, type: string, id: string, reason: ResyncReason): Promise<void> {
+  private async resync(channel: Channel, type: string, id: string, reason: ResyncReason, requestId?: string): Promise<void> {
     // NexxusClient.logger.debug('resync: fetching model', { label: 'resync', reason, type, id, channel: channel.getName() });
 
     try {
       const { data } = await this.send(new GetModelCommand({ id, type }));
-      channel.upsert(data);
+      channel.upsert(data, requestId);
       NexxusClient.logger.debug('resync: upserted', { label: 'resync', reason, type, id, channel: channel.getName() });
     } catch (error) {
       NexxusClient.logger.error('resync: failed', { label: 'resync', reason, type, id, channel: channel.getName(), error: error instanceof Error ? error.message : String(error) });

@@ -6,16 +6,21 @@ import { NexxusClient } from './Client';
 import EventEmitter from 'eventemitter3';
 import * as dot from 'dot-prop';
 
+/**
+ * A channel's events. The last argument of each, `requestId`, names the write
+ * that made the change ({@link WriteAcceptedOutput}), on the client that sent
+ * it; on every other client it is `undefined`.
+ */
 interface ChannelEvents {
-  model_created: (model: AppModel) => void;
+  model_created: (model: AppModel, requestId?: string) => void;
   /**
    * `model` is the channel's own copy, already changed. `previous` holds what
    * each changed field held before, keyed by the patches' paths
    * (`details.age`) — or, after a resync, whose `patches` are empty, by
    * top-level field. `version` and `updatedAt` are left out.
    */
-  model_updated: (model: AppModel, patches: JsonPatch[], previous: Record<string, any>) => void;
-  model_deleted: (model: ModelIdentity) => void;
+  model_updated: (model: AppModel, patches: JsonPatch[], previous: Record<string, any>, requestId?: string) => void;
+  model_deleted: (model: ModelIdentity, requestId?: string) => void;
 }
 
 /**
@@ -111,8 +116,9 @@ export class Channel extends EventEmitter<ChannelEvents> {
    * dropped). Emits `model_created` when the item is new to the channel,
    * otherwise `model_updated`, with no patches and the fields that differ from
    * the copy it replaced. Used for create events and GET-based resyncs.
+   * `requestId`, the write's that made the change, goes on the event.
    */
-  public upsert(model: AppModel): void {
+  public upsert(model: AppModel, requestId?: string): void {
     const current = this.items.get(model.id);
 
     if (current && Channel.isStale(model, current)) {
@@ -122,9 +128,9 @@ export class Channel extends EventEmitter<ChannelEvents> {
     this.items.set(model.id, model);
 
     if (current) {
-      this.emit('model_updated', model, [], Channel.changedFields(current, model));
+      this.emit('model_updated', model, [], Channel.changedFields(current, model), requestId);
     } else {
-      this.emit('model_created', model);
+      this.emit('model_created', model, requestId);
     }
   }
 
@@ -139,8 +145,10 @@ export class Channel extends EventEmitter<ChannelEvents> {
    * field with no value yet, say, whose type only the schema knows. The copy is
    * then put back as it was and nothing is emitted: it is behind the server,
    * and the caller must re-read it rather than build on it.
+   *
+   * `requestId`, the write's that made the change, goes on the event.
    */
-  public applyPatches(id: string, patches: JsonPatch[], version: number): boolean {
+  public applyPatches(id: string, patches: JsonPatch[], version: number, requestId?: string): boolean {
     const obj = this.items.get(id);
 
     if (!obj) {
@@ -159,7 +167,7 @@ export class Channel extends EventEmitter<ChannelEvents> {
 
     obj.version = version;
 
-    this.emit('model_updated', obj, patches, Channel.previousValues(before, patches));
+    this.emit('model_updated', obj, patches, Channel.previousValues(before, patches), requestId);
 
     return true;
   }
@@ -167,12 +175,13 @@ export class Channel extends EventEmitter<ChannelEvents> {
   /**
    * Remove a model from the channel; emits `model_deleted` only if it was
    * actually present (so consumers aren't notified about items outside their view).
+   * `requestId`, the write's that deleted it, goes on the event.
    */
-  public remove(model: ModelIdentity): boolean {
+  public remove(model: ModelIdentity, requestId?: string): boolean {
     const existed = this.items.delete(model.id);
 
     if (existed) {
-      this.emit('model_deleted', model);
+      this.emit('model_deleted', model, requestId);
     }
 
     return existed;

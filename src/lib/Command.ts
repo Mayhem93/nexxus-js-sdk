@@ -1,15 +1,21 @@
 import type { NexxusClientConfig } from './types';
 import type { StoredIdentity, StoredIdentityPatch } from './storage';
 
+/**
+ * How a request names the client's transport connection, in the
+ * `nxx-connection-id` header:
+ * - `'required'` — the request is about the connection: its subscriptions. The
+ *   client refuses to send it while none is registered.
+ * - `'optional'` — named when one is registered, so that the server tells that
+ *   connection how the request ended. Writes.
+ */
+export type CommandConnection = 'required' | 'optional';
+
 export type CommandOptions = {
   authEnabled?: boolean;
 
-  /**
-   * The request is about the client's transport connection — its
-   * subscriptions. The client names the connection in the `nxx-connection-id`
-   * header, and refuses to send the command while none is registered.
-   */
-  requiresConnection?: boolean;
+  /** How the request names the transport connection. Unset, it names none. */
+  connection?: CommandConnection;
 
   /**
    * Give up on the request after this many milliseconds. Unset means no limit
@@ -58,13 +64,13 @@ export abstract class Command<TInput = {}, TOutput = {}> {
    */
   public readonly input: TInput;
   private readonly auth: boolean;
-  private readonly connection: boolean;
+  private readonly connectionUse?: CommandConnection;
   private readonly timeout?: number;
 
   constructor(input: TInput, options: CommandOptions = {}) {
     this.input = input;
     this.auth = options.authEnabled ?? false;
-    this.connection = options.requiresConnection ?? false;
+    this.connectionUse = options.connection;
     this.timeout = options.timeoutMs;
   }
 
@@ -72,8 +78,9 @@ export abstract class Command<TInput = {}, TOutput = {}> {
     return this.auth;
   }
 
-  public requiresConnection(): boolean {
-    return this.connection;
+  /** How the request names the transport connection, if it does. */
+  public connection(): CommandConnection | undefined {
+    return this.connectionUse;
   }
 
   public timeoutMs(): number | undefined {

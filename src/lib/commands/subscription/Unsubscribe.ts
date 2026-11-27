@@ -56,7 +56,7 @@ export interface UnsubscribeOutput {
  */
 export class UnsubscribeCommand extends Command<UnsubscribeInput, UnsubscribeOutput> {
   constructor(input: UnsubscribeInput) {
-    super(input, { authEnabled: true, requiresConnection: true });
+    super(input, { authEnabled: true, connection: 'required' });
   }
 
   public resolveRequest() {

@@ -35,6 +35,9 @@ export interface WsClientConfig {
  *   `register` frame; the ack carries the connection's id.
  * - `token_refreshed` — the worker accepted a `refresh_access_token` frame.
  * - `transport_error` ({@link TransportErrorData}) — the worker refused a frame.
+ * - `request_completed` ({@link TransportRequestCompletedData}) and
+ *   `request_failed` ({@link TransportRequestFailedData}) — how a write that
+ *   named this connection ended.
  * - `closed` ({@link TransportDisconnect}, `closedByClient`) — the connection
  *   closed, from either end. `closedByClient` is `true` when {@link disconnect}
  *   closed it, and `false` when the server or the network did.
@@ -249,7 +252,7 @@ export class WsClient extends EventEmitter {
 
   /**
    * Parses an incoming frame and routes it by type:
-   * - acks and `error` frames are surfaced as emitter events;
+   * - acks, `error` frames and how a write ended are surfaced as emitter events;
    * - model-change events are forwarded to `onMessage` for channel routing.
    *
    * Shared by the browser and Node.js message handlers.
@@ -276,6 +279,14 @@ export class WsClient extends EventEmitter {
 
       case 'error':
         this.emit('transport_error', message.data);
+        break;
+
+      case 'request_completed':
+        this.emit('request_completed', message.data);
+        break;
+
+      case 'request_failed':
+        this.emit('request_failed', message.data);
         break;
 
       case 'model_created':
