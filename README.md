@@ -65,7 +65,7 @@ channel.on('model_deleted', (task) => console.log('deleted', task.id));
 
 // 4. Mutate — the server applies the write shortly after, and the change flows
 //    back to every subscriber via the channel. See "Writes" for its outcome.
-const { requestId } = await client.send(new CreateModelCommand({ type: 'task', /* ...fields */ }));
+const { requestId } = await client.send(new CreateModelCommand([{ type: 'task', /* ...fields */ }]));
 
 // ... on shutdown. Closes the transport and the identity store; a Node
 // process won't exit while the store's handle is open.
@@ -329,31 +329,46 @@ the subscription feeding it.
 
 ### Writes
 
-The server accepts a create, update or delete and applies it shortly after. So
-the command resolves with the `requestId` the server gave the write, not with
-the change:
+Creates, updates and deletes take a list: one request can write several
+models, of different types. The server accepts the request and applies it
+shortly after, so the command resolves with the `requestId` the server gave
+it, not with the change:
 
 ```ts
-const { requestId } = await client.send(new UpdateModelCommand({ type: 'task', id, patch }));
+const { requestId } = await client.send(new UpdateModelCommand([
+  { id: 'task_1', type: 'task', patches: [ { op: 'replace', path: [ 'status' ], value: [ 'done' ] } ] },
+  { id: 'note_7', type: 'note', patches: [ { op: 'incr', path: [ 'views' ], value: [ 1 ] } ] },
+]));
 ```
 
-While a transport connection is registered, the write names it, and the client
-then says how the write ended:
+A request takes at most the deployment's `maxBatchSize` items, 20 unless it
+sets another; 10 always fit. An update counts its patches instead.
+`UpdateUserCommand` takes a list of patches too, under the same limit. The
+server checks a request whole before writing anything, and refuses it over the
+first bad item, naming it: `items[1].patches[0]: …`. A request counts once
+against its route's rate limit, however many items it holds.
+
+Each item succeeds or fails on its own. While a transport connection is
+registered, the write names it, and the client then says how the request
+ended:
 
 ```ts
-client.on('request_completed', ({ requestId }) => { /* applied, and its subscribers were told */ });
-client.on('request_failed', ({ requestId }) => { /* not applied: the log line says why */ });
+client.on('request_completed', ({ requestId }) => { /* applied, and the subscribers were told */ });
+client.on('request_failed', ({ requestId }) => { /* not applied: the log says why, item by item */ });
 ```
 
-- If this connection is subscribed to the change, the channel event comes
-  first, with the write's `requestId` as its last argument.
+- When some items went through and some failed, both events fire for the
+  request, in either order.
+- If this connection is subscribed to the changes, their channel events come
+  first, in the request's order, each with the request's `requestId` as its
+  last argument.
 - An event can fire before the command resolves.
-- Each write is reported at most once. The client remembers the last 100 it
-  reported, and drops the server's repeats of their frames.
-- No event comes for a write sent while no connection was registered, one whose
-  connection closed first, or one the server lost track of. A write that went
-  through without its subscribers being told (`not_notified`) is logged, not
-  reported.
+- Each event fires at most once per request. The client remembers the last 100
+  requests, and drops the server's repeats of their frames.
+- No event comes for a request sent while no connection was registered, one
+  whose connection closed first, or one the server lost track of. Items that
+  went through without their subscribers being told (`not_notified`) are
+  logged, not reported.
 
 ### Versioning & resync
 

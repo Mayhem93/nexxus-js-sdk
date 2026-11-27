@@ -2,9 +2,9 @@ import { Command } from '../../Command';
 import type { WriteAcceptedOutput } from '../../types';
 
 /**
- * Input for deleting a model instance
+ * One model to delete.
  */
-export interface DeleteModelInput {
+export interface DeleteModelItem {
   /**
    * Unique identifier of the model instance
    * @example "task_abc123"
@@ -18,18 +18,26 @@ export interface DeleteModelInput {
   type: string;
 }
 
+/** The models to delete, of any of the application's types. */
+export type DeleteModelInput = DeleteModelItem[];
+
 /** What a delete answers: {@link WriteAcceptedOutput}. */
 export type DeleteModelOutput = WriteAcceptedOutput;
 
 /**
- * Command to delete a model instance by ID
+ * Command to delete app model instances by ID, one or more in a request.
  *
  * Asynchronous: the server accepts the delete, applies it shortly after, and
  * notifies the subscribers. The command resolves with the `requestId` the
  * server gave it; while a transport connection is registered, the client's
- * `request_completed` or `request_failed` event then says how it ended. An
- * instance that doesn't exist, or no longer does, is accepted too, and the
- * delete then fails with `not_found`.
+ * `request_completed` or `request_failed` event then says how it ended. Each
+ * model succeeds or fails on its own. A model that doesn't exist, or no longer
+ * does, is accepted too, and then fails with `not_found`. A transient model
+ * can't be deleted.
+ *
+ * A request takes at most the deployment's `maxBatchSize` models: 20 unless it
+ * sets another, and 10 always fit. Naming the same model twice is refused
+ * (`400`).
  *
  * A write the message queue doesn't confirm fails with
  * `ServiceUnavailableException` (`503`) and can be retried. One that was
@@ -40,11 +48,10 @@ export type DeleteModelOutput = WriteAcceptedOutput;
  * ```typescript
  * const client = new NexxusClient({ baseUrl: 'http://localhost:3000', appId: 'myapp', store });
  * // …after authenticating. The stored token is attached automatically.
- * const command = new DeleteModelCommand({
- *   id: 'task_abc123',
- *   type: 'task'
- * });
- * const { requestId } = await client.send(command);
+ * const { requestId } = await client.send(new DeleteModelCommand([
+ *   { id: 'task_abc123', type: 'task' },
+ *   { id: 'note_def456', type: 'note' },
+ * ]));
  * ```
  */
 export class DeleteModelCommand extends Command<DeleteModelInput, DeleteModelOutput> {
@@ -55,10 +62,8 @@ export class DeleteModelCommand extends Command<DeleteModelInput, DeleteModelOut
   public resolveRequest() {
     return {
       method: 'DELETE' as const,
-      path: `/model/${this.input.id}`,
-      body: {
-        type: this.input.type,
-      },
+      path: '/model/',
+      body: { items: this.input },
     };
   }
 

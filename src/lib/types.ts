@@ -555,7 +555,7 @@ export interface WriteAcceptedOutput {
 
 /**
  * Payload of the client's `request_completed` and `request_failed` events: the
- * write they're about.
+ * write they're about. A write whose items went different ways gets both.
  */
 export interface RequestOutcomeEvent {
   /** The id the write's command resolved with ({@link WriteAcceptedOutput}). */
@@ -563,7 +563,7 @@ export interface RequestOutcomeEvent {
 }
 
 /**
- * Why a write failed, as a `request_failed` frame says.
+ * Why a write, or one item of it, failed, as a `request_failed` frame says.
  *
  * - `not_found` — the record to update or delete doesn't exist: it never did,
  *   or it was deleted.
@@ -577,19 +577,37 @@ export interface RequestOutcomeEvent {
  */
 export type RequestFailureReason = 'not_found' | 'invalid' | 'error' | 'not_notified' | (string & {});
 
-/** Server → client: a write the connection sent went through, and its subscribers were told. */
-export interface TransportRequestCompletedData extends RequestOutcomeEvent {
-  event: 'request_completed';
-}
-
-/** Server → client: a write the connection sent failed. */
-export interface TransportRequestFailedData extends RequestOutcomeEvent {
-  event: 'request_failed';
+/** How a write, or one item of it, failed. */
+export interface RequestFailure {
   reason: RequestFailureReason;
 
   /** What went wrong, for humans. */
   message: string;
 }
+
+/** An item of a write that failed, by its place in the request's items, from 0. */
+export interface RequestItemFailure extends RequestFailure {
+  index: number;
+}
+
+/**
+ * Server → client: a write the connection sent went through, and its
+ * subscribers were told: every item of it, or the items listed.
+ */
+export interface TransportRequestCompletedData extends RequestOutcomeEvent {
+  event: 'request_completed';
+
+  /** The places of the items that went through, when not all did. */
+  items?: number[];
+}
+
+/**
+ * Server → client: a write the connection sent failed. Either every item of it
+ * failed the same way (`reason` and `message`), or the items listed failed,
+ * each its own way (`items`). When some items went through, a
+ * `request_completed` comes too, before or after this.
+ */
+export type TransportRequestFailedData = RequestOutcomeEvent & { event: 'request_failed' } & (RequestFailure | { items: RequestItemFailure[] });
 
 /**
  * Server → client acknowledgement of a `refresh_access_token` frame. A

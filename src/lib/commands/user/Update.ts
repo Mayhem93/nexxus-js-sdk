@@ -2,11 +2,9 @@ import { Command } from '../../Command';
 import type { JsonPatch } from '../../types';
 
 /**
- * Input for updating user profile using JsonPatch
+ * The patches to apply to the user's profile: in order, as one write.
  */
-export interface UpdateUserInput {
-  patch: JsonPatch;
-}
+export type UpdateUserInput = JsonPatch[];
 
 /**
  * User update response
@@ -20,6 +18,10 @@ export interface UpdateUserOutput {
 
 /**
  * Command to update authenticated user's profile using JsonPatch.
+ *
+ * The patches apply in order, as one write. A request takes at most the
+ * deployment's `maxBatchSize` patches: 20 unless it sets another, and 10
+ * always fit. An error names the patch it's about (`patches[1]: …`).
  *
  * **Paths the server refuses** (`400`):
  * - `username`, `userType`, `authProviders`, `devices`, `createdAt`, `updatedAt`
@@ -45,13 +47,10 @@ export interface UpdateUserOutput {
  *
  * @example
  * ```typescript
- * const result = await client.send(new UpdateUserCommand({
- *   patch: {
- *     op: 'replace',
- *     path: ['details.firstName', 'details.lastName'],
- *     value: ['Jonathan', 'Doe Jr.']
- *   }
- * }));
+ * const result = await client.send(new UpdateUserCommand([
+ *   { op: 'replace', path: ['details.firstName', 'details.lastName'], value: ['Jonathan', 'Doe Jr.'] },
+ *   { op: 'append', path: ['details.tags'], value: ['runner'] },
+ * ]));
  * console.log(result.message);
  * ```
  */
@@ -64,7 +63,7 @@ export class UpdateUserCommand extends Command<UpdateUserInput, UpdateUserOutput
     return {
       method: 'PUT' as const,
       path: '/user/',
-      body: this.input,
+      body: { patches: this.input },
     };
   }
 

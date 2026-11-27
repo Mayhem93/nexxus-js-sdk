@@ -10,6 +10,7 @@ import type {
   SessionEndedEvent,
   ResyncReason,
   RequestOutcomeEvent,
+  RequestFailure,
   TransportRequestCompletedData,
   TransportRequestFailedData,
 } from './types';
@@ -26,6 +27,9 @@ import { createLogger, configureLogger } from './logger';
 import { IdentityStore, createDefaultStore, type StoredIdentity, type StoredIdentityPatch } from './storage';
 import EventEmitter from 'eventemitter3';
 import type { Logger, ILogObj } from 'tslog';
+
+/** The client's events about how a write ended. */
+type RequestOutcomeName = 'request_completed' | 'request_failed';
 
 /**
  * Main Nexxus API client.
@@ -48,14 +52,16 @@ import type { Logger, ILogObj } from 'tslog';
  * - `session_ended` ({@link SessionEndedEvent}) — the session is over and the
  *   user has to sign in again. The device id is kept; the transport is closed.
  * - `request_completed` ({@link RequestOutcomeEvent}) — a create, update or
- *   delete went through, and its subscribers were told.
- * - `request_failed` ({@link RequestOutcomeEvent}) — one failed, and wasn't
- *   applied. The log line says why.
+ *   delete went through, and its subscribers were told: every item of it, or
+ *   some.
+ * - `request_failed` ({@link RequestOutcomeEvent}) — all or some of its items
+ *   failed, and weren't applied. The log lines say why.
  * - `error` — a background operation failed.
  *
  * The two request events come only for a write sent while a transport
  * connection was registered, and only while it stays open. Each fires at most
- * once per request, possibly before the write's command resolves.
+ * once per request, possibly before the write's command resolves. When some
+ * items went through and some failed, both fire, in either order.
  */
 export class NexxusClient extends EventEmitter {
   /**
@@ -190,8 +196,11 @@ export class NexxusClient extends EventEmitter {
   /** The wait before the next attempt; grows only over consecutive `1013`s. */
   private reconnectDelayMs = NexxusClient.RECONNECT_DELAY_MS;
 
-  /** The writes already reported, oldest first; at most {@link REPORTED_REQUESTS_KEPT}. */
-  private readonly reportedRequests = new Set<string>();
+  /**
+   * The writes already reported, oldest first, each with the events reported
+   * for it; at most {@link REPORTED_REQUESTS_KEPT}.
+   */
+  private readonly reportedRequests = new Map<string, Set<RequestOutcomeName>>();
 
   constructor(config: NexxusClientConfig) {
     super();
@@ -1335,47 +1344,69 @@ export class NexxusClient extends EventEmitter {
 
   // --- write requests ------------------------------------------------------
 
-  /** A write that named this connection went through: say so, once. */
+  /**
+   * A write that named this connection went through, every item of it or the
+   * ones listed: say so, once.
+   */
   private onRequestCompleted({ requestId }: TransportRequestCompletedData): void {
-    if (this.isFirstReport(requestId)) {
+    if (this.isFirstReport(requestId, 'request_completed')) {
       this.emit('request_completed', { requestId } satisfies RequestOutcomeEvent);
     }
   }
 
   /**
-   * A write that named this connection failed. `not_notified` isn't a failure
-   * of the write, which went through, only its subscribers weren't told: it's
-   * logged, not reported. Any other reason is reported, once, and logged with
-   * the server's message, which the event doesn't carry.
+   * A write that named this connection failed, every item of it or the ones
+   * listed. The failure is reported once, and each failed item logged with the
+   * server's message, which the event doesn't carry. `not_notified` isn't a
+   * failure: those items went through, only their subscribers weren't told. So
+   * it's logged, not reported, and a frame naming nothing else fires nothing.
    */
-  private onRequestFailed({ requestId, reason, message }: TransportRequestFailedData): void {
-    if (reason === 'not_notified') {
-      NexxusClient.logger.warn('request: went through, but its subscribers were not told', { label: 'request', requestId, error: message });
+  private onRequestFailed(failed: TransportRequestFailedData): void {
+    const { requestId } = failed;
+    // Without `items`, the reason is every item's.
+    const failures: (RequestFailure & { index?: number })[] = 'items' in failed ? failed.items : [ failed ];
+    const unnotified = failures.filter(({ reason }) => reason === 'not_notified');
+    const failedItems = failures.filter(({ reason }) => reason !== 'not_notified');
 
+    for (const { index, message } of unnotified) {
+      NexxusClient.logger.warn('request: went through, but its subscribers were not told', { label: 'request', requestId, index, error: message });
+    }
+
+    if (failedItems.length === 0 || !this.isFirstReport(requestId, 'request_failed')) {
       return;
     }
 
-    if (this.isFirstReport(requestId)) {
-      NexxusClient.logger.warn('request: failed', { label: 'request', requestId, reason, error: message });
-      this.emit('request_failed', { requestId } satisfies RequestOutcomeEvent);
+    for (const { index, reason, message } of failedItems) {
+      NexxusClient.logger.warn('request: failed', { label: 'request', requestId, index, reason, error: message });
     }
+
+    this.emit('request_failed', { requestId } satisfies RequestOutcomeEvent);
   }
 
   /**
-   * Whether a write's outcome is news, remembering it if so. The server can
-   * send a frame more than once, and rarely a `request_failed` after the
-   * `request_completed` of a write that went through: the first frame stands.
+   * Whether an event is news for the request, remembering it if so. The server
+   * can send a frame more than once, so each event fires once per request; a
+   * write whose items went different ways gets both. Repeats come soon after
+   * the first, so the last {@link REPORTED_REQUESTS_KEPT} requests are enough.
    */
-  private isFirstReport(requestId: string): boolean {
-    if (this.reportedRequests.has(requestId)) {
+  private isFirstReport(requestId: string, event: RequestOutcomeName): boolean {
+    const reported = this.reportedRequests.get(requestId);
+
+    if (reported?.has(event)) {
       return false;
     }
 
-    this.reportedRequests.add(requestId);
+    if (reported) {
+      reported.add(event);
+
+      return true;
+    }
+
+    this.reportedRequests.set(requestId, new Set([ event ]));
 
     if (this.reportedRequests.size > NexxusClient.REPORTED_REQUESTS_KEPT) {
-      // A set keeps insertion order: the first is the oldest.
-      const [ oldest ] = this.reportedRequests;
+      // A map keeps insertion order: the first is the oldest.
+      const [ oldest ] = this.reportedRequests.keys();
 
       this.reportedRequests.delete(oldest);
     }
