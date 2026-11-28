@@ -33,6 +33,9 @@ export interface GetModelOutput {
  *
  * This operation is synchronous and reads directly from the database.
  *
+ * A transient model is never stored, so it can't be read: the request is
+ * refused with `InvalidParametersException` (`400`).
+ *
  * @example
  * ```typescript
  * const client = new NexxusClient({ baseUrl: 'http://localhost:3000', appId: 'myapp', store });

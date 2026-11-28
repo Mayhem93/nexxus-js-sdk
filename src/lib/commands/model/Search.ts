@@ -21,6 +21,9 @@ export type SearchInput = ScopedModelQuery & Paginated;
  * permits. Note this differs from `CountCommand`, which is gated at the action
  * level only and still counts rows the caller could not read.
  *
+ * A transient model is never stored, so it can't be searched: the request is
+ * refused with `InvalidParametersException` (`400`). Subscribe to it instead.
+ *
  * @example
  * ```typescript
  * const tasks = await client.send(new SearchCommand({

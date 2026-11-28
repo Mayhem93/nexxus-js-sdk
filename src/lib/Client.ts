@@ -432,8 +432,8 @@ export class NexxusClient extends EventEmitter {
     }
   }
 
-  public getChannel(channelId: string): ReadonlyChannel | undefined {
-    return this.channels.get(channelId);
+  public getChannel(name: string): ReadonlyChannel | undefined {
+    return this.channels.get(name);
   }
 
   public getChannels(): Iterable<ReadonlyChannel> {

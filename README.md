@@ -285,7 +285,7 @@ for (const [id, task] of channel.entries()) { }  // iterate [id, model] pairs
 await channel.remoteCount();         // total matching on the server, on demand
 ```
 
-`channel.size` is what you hold locally; `channel.remoteCount()` is the server-side total for the channel's query (issued only when you call it — never automatically). For a single-`id` subscription it resolves locally without a request.
+`channel.size` is what you hold locally; `channel.remoteCount()` is the server-side total for the channel's query (issued only when you call it — never automatically). It resolves locally, without a request, for a single-`id` subscription and on a transient model (always 0).
 
 `model_updated` passes the model, the patches applied, and `previous`: what each
 changed field held before, to show how it changed:
@@ -305,6 +305,21 @@ changes by identity, such as React's, store a copy (`{ ...task }`).
 Every channel event also takes a last argument, `requestId`. It's set on the
 client whose write made the change (see [Writes](#writes)), and `undefined` on
 every other client.
+
+A transient model is never stored, so its channel keeps nothing and has no
+history: `channel.transient` is `true`, the channel stays empty, and it emits
+`model_created` for each model created while you're subscribed. Those models
+are never updated or deleted. Keep what you need from the event:
+
+```ts
+const pings = await client.send(new SubscribeCommand({ type: 'ping' }));
+
+pings.on('model_created', ping => notify(ping));
+```
+
+Subscribing to a transient model takes `userId` and `filter`, but `id`, `limit`
+and `offset` are refused with `InvalidParametersException`. Reading one with
+`GetModelCommand`, `SearchCommand` or `CountCommand` is refused the same way.
 
 For a one-off read, use `SearchCommand` instead — a separate route, not a mode
 of subscribing. It needs no transport connection, creates no channel, and

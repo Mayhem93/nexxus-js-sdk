@@ -12,6 +12,7 @@ import * as dot from 'dot-prop';
  * it; on every other client it is `undefined`.
  */
 interface ChannelEvents {
+  /** On a transient channel, `model` is passed on and not kept: `get` won't find it. */
   model_created: (model: AppModel, requestId?: string) => void;
   /**
    * `model` is the channel's own copy, already changed. `previous` holds what
@@ -33,7 +34,7 @@ interface ChannelEvents {
  */
 export type ReadonlyChannel = Pick<
   Channel,
-  'getName' | 'get' | 'has' | 'size' | 'remoteCount' | 'entries' | 'on' | 'once' | 'off' | typeof Symbol.iterator
+  'getName' | 'transient' | 'get' | 'has' | 'size' | 'remoteCount' | 'entries' | 'on' | 'once' | 'off' | typeof Symbol.iterator
 >;
 
 export class Channel extends EventEmitter<ChannelEvents> {
@@ -42,6 +43,14 @@ export class Channel extends EventEmitter<ChannelEvents> {
    * say that a model changed, not how.
    */
   private static readonly UNTRACKED_FIELDS = new Set([ 'version', 'updatedAt' ]);
+
+  /**
+   * Whether the channel is on a transient model. Those are never stored, so
+   * the channel keeps nothing: it passes on `model_created` for each one
+   * created while subscribed, and stays empty. They are never updated or
+   * deleted.
+   */
+  public readonly transient: boolean;
 
   private name: string;
   private readonly items: Map<string, AppModel> = new Map();
@@ -55,10 +64,13 @@ export class Channel extends EventEmitter<ChannelEvents> {
 
   constructor(input: SubscribeOutput, subscription: ScopedModelQuery) {
     super();
-    this.name = input.data.channelId;
+    this.name = input.data.channel;
     this.subscription = subscription;
+    // A stored model's reply always has a first page, if an empty one; a
+    // transient model's has none.
+    this.transient = input.data.items === undefined;
 
-    for (const item of input.data.items) {
+    for (const item of input.data.items ?? []) {
       this.items.set(item.id, item);
     }
   }
@@ -81,9 +93,12 @@ export class Channel extends EventEmitter<ChannelEvents> {
    * the count endpoint has no `id` parameter, so a request would count the whole
    * model set rather than the single targeted instance. The local view is kept
    * accurate by real-time events.
+   *
+   * A transient channel resolves locally too, to 0: the server stores none of
+   * its models, and refuses to count them.
    */
   public async remoteCount(): Promise<number> {
-    if (this.subscription.id !== undefined) {
+    if (this.transient || this.subscription.id !== undefined) {
       return this.size;
     }
 
@@ -116,9 +131,16 @@ export class Channel extends EventEmitter<ChannelEvents> {
    * dropped). Emits `model_created` when the item is new to the channel,
    * otherwise `model_updated`, with no patches and the fields that differ from
    * the copy it replaced. Used for create events and GET-based resyncs.
+   * A transient channel keeps nothing, and only emits `model_created`.
    * `requestId`, the write's that made the change, goes on the event.
    */
   public upsert(model: AppModel, requestId?: string): void {
+    if (this.transient) {
+      this.emit('model_created', model, requestId);
+
+      return;
+    }
+
     const current = this.items.get(model.id);
 
     if (current && Channel.isStale(model, current)) {
@@ -206,11 +228,10 @@ export class Channel extends EventEmitter<ChannelEvents> {
   /**
    * Whether `incoming` is no newer than `current` and should be dropped.
    *
-   * Ordering needs a version on both sides. A model without one is transient —
-   * it skipped the writer, so nothing stamped it — and transient models are
-   * create-only, so there is no later update for it to race; the write is let
-   * through. Likewise a versioned model always supersedes an unversioned copy,
-   * since it is the strictly more informative of the two.
+   * Ordering needs a version on both sides. Only stored models get here — a
+   * transient channel keeps nothing — and the writer stamps every one, so a
+   * model without a version isn't expected. If one comes, it can't be ordered,
+   * and is let through.
    */
   private static isStale(incoming: AppModel, current: AppModel): boolean {
     if (incoming.version === undefined || current.version === undefined) {

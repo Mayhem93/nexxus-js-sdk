@@ -18,6 +18,10 @@ export type CountInput = ModelQuery;
  * `userId`/`filter` — independent of any pagination. Usable on its own, or via
  * {@link Channel.remoteCount} which reuses the channel's own subscription criteria.
  *
+ * A transient model is never stored, so it can't be counted: the request is
+ * refused with `InvalidParametersException` (`400`). Its channel's
+ * `remoteCount()` resolves to 0 without asking.
+ *
  * @example
  * ```typescript
  * const total = await client.send(new CountCommand({ type: 'task', filter: { priority: 'high' } }));

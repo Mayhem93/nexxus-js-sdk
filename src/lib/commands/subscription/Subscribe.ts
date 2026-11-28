@@ -12,19 +12,20 @@ export type SubscribeInput = ScopedModelQuery & Paginated;
  * Subscription response
  */
 export interface SubscribeOutput {
-  data :{
+  data: {
     /**
-   * Unique subscription channel identifier.
-   * Used internally to route real-time updates.
-   * @example "nxx:subscription:myapp:task:partition:0"
-   */
-    channelId: string;
+     * The channel's key, which routes real-time updates to it. An unsubscribe
+     * answers with the same key.
+     * @example "nxx:subscription:myapp:task"
+     */
+    channel: string;
 
     /**
-     * Array of model instances matching the subscription criteria
+     * The first page of models matching the subscription criteria, `[]` when
+     * none do. Absent for a transient model, which is never stored.
      */
-    items: AppModel[];
-  }
+    items?: AppModel[];
+  };
 }
 
 /**
@@ -35,6 +36,12 @@ export interface SubscribeOutput {
  * registered, the command fails before sending anything. The subscription ends
  * when the connection closes — and if the connection closes while subscribing,
  * the server answers `DeviceNotConnectedException`.
+ *
+ * A transient model is never stored, so its channel keeps nothing and has no
+ * history: it passes on `model_created` for each model created while
+ * subscribed, and {@link ReadonlyChannel.transient} is `true`. A subscription
+ * to one takes `userId` and `filter`; `id`, `limit` and `offset` are refused
+ * with `InvalidParametersException` (`400`), and nothing is subscribed.
  *
  * For a one-off query with no subscription and no channel, use
  * {@link SearchCommand} instead.
